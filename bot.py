@@ -172,22 +172,104 @@ async def get_schedule_image():
 
 # ---------------- ПОИСК ГРУППЫ ----------------
 
-def find_group_position(image, group):
 
+def find_group_position(image, group):
     prepared = ImageOps.grayscale(image)
     prepared = ImageOps.autocontrast(prepared)
 
-    # Увеличиваем фотографию для OCR
     scale = 2
-
     prepared = prepared.resize(
-        (
-            prepared.width * scale,
-            prepared.height * scale,
-        )
+        (prepared.width * scale, prepared.height * scale)
     )
 
-logging.info("Начинаю OCR распознавание группы: %s", group)
+    logging.info("Начинаю OCR распознавание группы: %s", group)
+
+    data = pytesseract.image_to_data(
+        prepared,
+        lang="rus+eng",
+        config="--psm 11",
+        output_type=pytesseract.Output.DICT,
+        timeout=40,
+    )
+
+    logging.info("OCR распознавание завершено")
+
+    target = normalize(group)
+    lines = {}
+    headers = []
+
+    for i, word in enumerate(data["text"]):
+        word = word.strip()
+        if not word:
+            continue
+
+        key = (
+            data["block_num"][i],
+            data["par_num"][i],
+            data["line_num"][i],
+        )
+
+        lines.setdefault(key, []).append({
+            "text": word,
+            "left": data["left"][i],
+            "top": data["top"][i],
+            "width": data["width"][i],
+            "height": data["height"][i],
+        })
+
+    found = []
+
+    for words in lines.values():
+        text = "".join(w["text"] for w in words)
+        normalized = normalize(text)
+
+        if not normalized:
+            continue
+
+        left = min(w["left"] for w in words)
+        top = min(w["top"] for w in words)
+        right = max(w["left"] + w["width"] for w in words)
+        bottom = max(w["top"] + w["height"] for w in words)
+
+        ratio = SequenceMatcher(
+            None, target, normalized
+        ).ratio()
+
+        if target in normalized or ratio >= 0.75:
+            found.append({
+                "left": left / scale,
+                "top": top / scale,
+                "right": right / scale,
+                "bottom": bottom / scale,
+                "score": ratio,
+            })
+
+        if (
+            4 <= len(normalized) <= 12
+            and re.match(r"^\d+[А-ЯA-Z0-9]+$", normalized)
+        ):
+            headers.append({
+                "left": left / scale,
+                "top": top / scale,
+                "right": right / scale,
+                "bottom": bottom / scale,
+            })
+
+    if not found:
+        raise RuntimeError(
+            f"OCR не нашёл группу {group} на фотографии"
+        )
+
+    found.sort(
+        key=lambda item: item["score"],
+        reverse=True,
+    )
+
+    result = found[0]
+
+    logging.info("Группа %s найдена: %s", group, result)
+
+    return result, headers
 
 data = pytesseract.image_to_data(
     prepared,
