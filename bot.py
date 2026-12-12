@@ -3,13 +3,15 @@ import asyncio
 import logging
 import os
 import io
+import re
+from difflib import SequenceMatcher
+from urllib.parse import urljoin, urlparse
+from pathlib import PurePosixPath
 
 import aiohttp
-import fitz
-from PIL import Image
-
+import pytesseract
+from PIL import Image, ImageOps
 from bs4 import BeautifulSoup
-from urllib.parse import urljoin
 
 from aiohttp import web
 
@@ -36,12 +38,18 @@ WEBHOOK_PATH = "/telegram-webhook"
 SCHEDULE_PAGE = "https://simfpolyteh.ru/schedule"
 
 logging.basicConfig(level=logging.INFO)
-
 dp = Dispatcher()
 
 
-# Находим актуальный PDF расписания первого корпуса
-async def get_pdf():
+# Нормализуем название группы для сравнения с OCR
+def normalize(text):
+    text = text.upper().replace("З", "3")
+    text = text.replace("О", "0")
+    return re.sub(r"[^А-ЯA-Z0-9]", "", text)
+
+
+# Получаем свежую фотографию с сайта
+async def get_schedule_image():
 
     timeout = aiohttp.ClientTimeout(total=60)
     headers = {"User-Agent": "Mozilla/5.0"}
@@ -57,164 +65,249 @@ async def get_pdf():
 
         soup = BeautifulSoup(html, "html.parser")
 
-        pdf_url = None
+        label = soup.find(
+            string=lambda text: (
+                text and "Первый корпус" in text
+            )
+        )
 
-        for link in soup.find_all("a", href=True):
-            text = link.get_text(" ", strip=True)
+        if label is None:
+            raise Exception("Не найден раздел первого корпуса")
 
-            if "Расписание 1 корпус" in text:
-                pdf_url = urljoin(
-                    SCHEDULE_PAGE,
-                    link["href"]
-                )
-                break
+        image = label.find_next("img")
 
-        if not pdf_url:
-            raise Exception("Не найден PDF первого корпуса")
+        if image is None:
+            raise Exception("Не найдена фотография расписания")
 
-        async with session.get(pdf_url) as response:
+        image_url = (
+            image.get("src")
+            or image.get("data-src")
+        )
+
+        if not image_url:
+            raise Exception("Не найден адрес фотографии")
+
+        image_url = urljoin(SCHEDULE_PAGE, image_url)
+
+        async with session.get(image_url) as response:
             response.raise_for_status()
-            pdf_data = await response.read()
 
-        return pdf_data
-
-
-# Выделяем из PDF расписание одной группы
-def extract_group_image(pdf_data, group):
-
-    document = fitz.open(
-        stream=pdf_data,
-        filetype="pdf"
-    )
-
-    try:
-        selected_page = None
-        group_rect = None
-
-        # Ищем страницу, на которой находится группа
-        for page in document:
-            matches = page.search_for(group)
-
-            if matches:
-                selected_page = page
-                group_rect = matches[0]
-                break
-
-        if selected_page is None:
-            raise Exception(
-                f"Группа {group} не найдена в PDF"
+            content_type = response.headers.get(
+                "Content-Type", ""
             )
 
-        zoom = 2
+            if not content_type.startswith("image/"):
+                raise Exception("Сайт вернул не фотографию")
 
-        pixmap = selected_page.get_pixmap(
-            matrix=fitz.Matrix(zoom, zoom),
-            alpha=False
+            image_data = await response.read()
+
+        if not image_data:
+            raise Exception("Фотография пустая")
+
+        return image_data
+
+
+# Находим название группы на фотографии
+def find_group_box(image, group):
+
+    prepared = ImageOps.grayscale(image)
+    prepared = ImageOps.autocontrast(prepared)
+
+    # Увеличиваем изображение для распознавания
+    scale = 2
+    prepared = prepared.resize(
+        (prepared.width * scale, prepared.height * scale)
+    )
+
+    data = pytesseract.image_to_data(
+        prepared,
+        lang="rus+eng",
+        config="--psm 11",
+        output_type=pytesseract.Output.DICT
+    )
+
+    target = normalize(group)
+    found = []
+
+    # Собираем слова в строки OCR
+    lines = {}
+
+    for i, word in enumerate(data["text"]):
+        word = word.strip()
+
+        if not word:
+            continue
+
+        key = (
+            data["block_num"][i],
+            data["par_num"][i],
+            data["line_num"][i]
         )
 
-        image = Image.open(
-            io.BytesIO(pixmap.tobytes("png"))
-        ).convert("RGB")
+        if key not in lines:
+            lines[key] = []
 
-        gray = image.convert("L")
+        lines[key].append({
+            "text": word,
+            "left": data["left"][i],
+            "top": data["top"][i],
+            "width": data["width"][i],
+            "height": data["height"][i]
+        })
 
-        width, height = image.size
+    for words in lines.values():
 
-        x0 = int(width * 0.01)
-        x1 = int(width * 0.99)
+        line_text = normalize(
+            "".join(word["text"] for word in words)
+        )
 
-        # Ищем горизонтальные линии таблицы
-        candidates = []
+        ratio = SequenceMatcher(
+            None,
+            target,
+            line_text
+        ).ratio()
+
+        if target in line_text or ratio >= 0.82:
+
+            left = min(w["left"] for w in words)
+            top = min(w["top"] for w in words)
+
+            right = max(
+                w["left"] + w["width"] for w in words
+            )
+
+            bottom = max(
+                w["top"] + w["height"] for w in words
+            )
+
+            found.append((
+                left / scale,
+                top / scale,
+                right / scale,
+                bottom / scale,
+                ratio
+            ))
+
+    if not found:
+        raise Exception(
+            f"Не удалось найти группу {group} на фотографии"
+        )
+
+    # Берём наиболее подходящее совпадение
+    found.sort(key=lambda item: item[4], reverse=True)
+
+    return found[0][:4]
+
+
+# Определяем вертикальные границы колонки
+def find_vertical_lines(image):
+
+    gray = ImageOps.grayscale(image)
+    width, height = gray.size
+
+    candidates = []
+
+    for x in range(width):
+
+        dark = 0
 
         for y in range(height):
-            dark_pixels = 0
+            if gray.getpixel((x, y)) < 100:
+                dark += 1
 
-            for x in range(x0, x1, 2):
-                if gray.getpixel((x, y)) < 100:
-                    dark_pixels += 1
+        if dark > height * 0.25:
+            candidates.append(x)
 
-            if dark_pixels > (x1 - x0) * 0.32:
-                candidates.append(y)
+    lines = []
 
-        # Объединяем соседние пиксели линий
-        lines = []
+    if candidates:
+        start = candidates[0]
+        previous = candidates[0]
 
-        if candidates:
-            start = candidates[0]
-            previous = candidates[0]
+        for x in candidates[1:]:
 
-            for y in candidates[1:]:
-                if y > previous + 2:
-                    lines.append((start + previous) // 2)
-                    start = y
+            if x > previous + 3:
+                lines.append((start + previous) // 2)
+                start = x
 
-                previous = y
+            previous = x
 
-            lines.append((start + previous) // 2)
+        lines.append((start + previous) // 2)
 
-        if len(lines) < 3:
-            raise Exception("Не удалось определить границы таблицы")
+    return lines
 
-        # Находим строку нужной группы
-        center_y = (
-            (group_rect.y0 + group_rect.y1) / 2
-        ) * zoom
 
-        upper_lines = [
-            y for y in lines if y < center_y
-        ]
+# Обрезаем колонку нужной группы
+def extract_group_image(image_data, group):
 
-        lower_lines = [
-            y for y in lines if y > center_y
-        ]
+    image = Image.open(
+        io.BytesIO(image_data)
+    ).convert("RGB")
 
-        if not upper_lines or not lower_lines:
-            raise Exception("Не найдены границы строки группы")
+    left, top, right, bottom = find_group_box(
+        image,
+        group
+    )
 
-        row_top = max(upper_lines)
-        row_bottom = min(lower_lines)
+    vertical_lines = find_vertical_lines(image)
 
-        # Верхняя часть таблицы с днями недели
-        header = image.crop((
-            x0,
-            lines[0],
-            x1,
-            lines[2] + 2
-        ))
+    center_x = (left + right) / 2
 
-        # Только строка выбранной группы
-        row = image.crop((
-            x0,
-            row_top,
-            x1,
-            row_bottom
-        ))
+    left_lines = [
+        x for x in vertical_lines if x < center_x
+    ]
 
-        # Объединяем заголовок и строку
-        result = Image.new(
-            "RGB",
-            (
-                max(header.width, row.width),
-                header.height + row.height + 12
-            ),
-            "white"
+    right_lines = [
+        x for x in vertical_lines if x > center_x
+    ]
+
+    if not left_lines or not right_lines:
+        raise Exception(
+            "Не удалось определить границы колонки группы"
         )
 
-        result.paste(header, (0, 0))
-        result.paste(row, (0, header.height + 12))
+    x0 = max(left_lines)
+    x1 = min(right_lines)
 
-        output = io.BytesIO()
+    # Небольшой отступ от линий таблицы
+    padding = 2
 
-        result.save(
-            output,
-            format="JPEG",
-            quality=95
-        )
+    x0 = max(0, x0 + padding)
+    x1 = min(image.width, x1 - padding)
 
-        return output.getvalue()
+    if x1 <= x0:
+        raise Exception("Неверные границы вырезки")
 
-    finally:
-        document.close()
+    # Вырезаем всю высоту выбранной колонки
+    result = image.crop((
+        x0,
+        0,
+        x1,
+        image.height
+    ))
+
+    output = io.BytesIO()
+
+    result.save(
+        output,
+        format="PNG"
+    )
+
+    return output.getvalue()
+
+
+# Получение и обработка расписания
+async def get_group_schedule(group):
+
+    image_data = await get_schedule_image()
+
+    cropped = await asyncio.to_thread(
+        extract_group_image,
+        image_data,
+        group
+    )
+
+    return cropped
 
 
 # Кнопки выбора группы
@@ -245,8 +338,7 @@ async def start(message: Message):
     await message.answer(
         "Привет! 👋\n"
         "Я бот расписания Политехнического колледжа.\n\n"
-        "Нажми кнопку ниже, чтобы выбрать свою группу "
-        "и получить расписание.",
+        "Выбери свою группу:",
         reply_markup=group_keyboard()
     )
 
@@ -270,22 +362,17 @@ async def send_group_schedule(callback: CallbackQuery):
 
     await callback.answer("Загружаю расписание...")
 
-    await callback.message.answer(
-        f"⏳ Загружаю расписание группы {group}..."
+    status = await callback.message.answer(
+        f"⏳ Ищу актуальное расписание группы {group}..."
     )
 
     try:
-        pdf_data = await get_pdf()
 
-        image_data = await asyncio.to_thread(
-            extract_group_image,
-            pdf_data,
-            group
-        )
+        image_data = await get_group_schedule(group)
 
         photo = BufferedInputFile(
             image_data,
-            filename=f"{group}.jpg"
+            filename=f"{group}.png"
         )
 
         await callback.message.answer_photo(
@@ -293,13 +380,15 @@ async def send_group_schedule(callback: CallbackQuery):
             caption=f"📚 Расписание группы {group}"
         )
 
+        await status.delete()
+
     except Exception:
 
         logging.exception("Ошибка получения расписания")
 
-        await callback.message.answer(
-            "❌ Не удалось получить расписание. "
-            "Попробуй немного позже."
+        await status.edit_text(
+            "❌ Не удалось найти или обрезать расписание. "
+            "Попробуй позже."
         )
 
 
