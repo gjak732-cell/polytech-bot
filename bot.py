@@ -187,12 +187,17 @@ def find_group_position(image, group):
         )
     )
 
-    data = pytesseract.image_to_data(
-        prepared,
-        lang="rus+eng",
-        config="--psm 11",
-        output_type=pytesseract.Output.DICT,
-    )
+logging.info("Начинаю OCR распознавание группы: %s", group)
+
+data = pytesseract.image_to_data(
+    prepared,
+    lang="rus+eng",
+    config="--psm 11",
+    output_type=pytesseract.Output.DICT,
+    timeout=40,
+)
+
+logging.info("OCR распознавание завершено")
 
     target = normalize(group)
 
