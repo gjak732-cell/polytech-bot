@@ -177,7 +177,7 @@ def find_group_position(image, group):
     prepared = ImageOps.grayscale(image)
     prepared = ImageOps.autocontrast(prepared)
 
-    scale = 2
+    scale = 1
     prepared = prepared.resize(
         (prepared.width * scale, prepared.height * scale)
     )
