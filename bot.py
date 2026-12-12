@@ -1,191 +1,95 @@
 
-    x0 = max(left_lines)
-    x1 = min(right_lines)
+import asyncio
+import io
+import logging
+import os
+import re
+from difflib import SequenceMatcher
+from urllib.parse import urljoin
 
-    # Ищем следующий заголовок группы
-    # в том же столбце таблицы
-    next_headers = []
+import aiohttp
+import pytesseract
+from PIL import Image, ImageOps
+from bs4 import BeautifulSoup
+from aiohttp import web
 
-    for header in headers:
-
-        header_x = (
-            header["left"] + header["right"]
-        ) / 2
-
-        header_y = (
-            header["top"] + header["bottom"]
-        ) / 2
-
-        if (
-            x0 < header_x < x1
-            and header_y > center_y + 10
-        ):
-            next_headers.append(header_y)
-
-    if next_headers:
-        y1 = min(next_headers) - 5
-    else:
-        y1 = image.height
-
-    y0 = max(0, int(position["top"]) - 8)
-
-    x0 = max(0, x0 + 2)
-    x1 = min(image.width, x1 - 2)
-    y1 = min(image.height, int(y1))
-
-    if x1 <= x0 or y1 <= y0:
-        raise RuntimeError(
-            "Получились неправильные границы вырезки"
-        )
-
-    result = image.crop((
-        x0,
-        y0,
-        x1,
-        y1,
-    ))
-
-    output = io.BytesIO()
-
-    result.save(
-        output,
-        format="PNG",
-    )
-
-    logging.info(
-        "Размер вырезки группы %s: %s",
-        group,
-        result.size,
-    )
-
-    return output.getvalue()
+from aiogram import Bot, Dispatcher, F
+from aiogram.filters import Command
+from aiogram.types import (
+    Message,
+    CallbackQuery,
+    BufferedInputFile,
+    InlineKeyboardMarkup,
+    InlineKeyboardButton,
+)
+from aiogram.webhook.aiohttp_server import (
+    SimpleRequestHandler,
+    setup_application,
+)
 
 
-# ---------------- ПОЛУЧЕНИЕ РАСПИСАНИЯ ----------------
+# ---------------- НАСТРОЙКИ ----------------
 
-async def get_group_schedule(group):
+TOKEN = os.getenv("BOT_TOKEN")
+HOST = os.getenv("RENDER_EXTERNAL_HOSTNAME")
+PORT = int(os.getenv("PORT", "10000"))
 
-    image_data = await get_schedule_image()
+WEBHOOK_PATH = "/telegram-webhook"
+SCHEDULE_PAGE = "https://simfpolyteh.ru/schedule"
 
-    cropped = await asyncio.to_thread(
-        extract_group_image,
-        image_data,
-        group,
-    )
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(message)s",
+)
 
-    return cropped
+dp = Dispatcher()
 
 
-# ---------------- КОМАНДЫ БОТА ----------------
+# ---------------- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ----------------
 
-@dp.message(Command("start"))
-async def start(message: Message):
+def normalize(text):
+    text = text.upper()
+    text = text.replace("З", "3")
+    text = text.replace("О", "0")
+    return re.sub(r"[^А-ЯA-Z0-9]", "", text)
 
-    await message.answer(
-        "Привет! 👋\n"
-        "Я бот расписания Политехнического колледжа.\n\n"
-        "Выбери свою группу:",
-        reply_markup=group_keyboard(),
+
+def group_keyboard():
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="34ИСП-П",
+                    callback_data="group:34ИСП-П",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="3ИСП-В1",
+                    callback_data="group:3ИСП-В1",
+                )
+            ],
+        ]
     )
 
 
-@dp.message(Command("raspisanie"))
-@dp.message(F.text.casefold() == "расписание")
-async def schedule(message: Message):
+# ---------------- ЗАГРУЗКА ФОТОГРАФИИ ----------------
 
-    await message.answer(
-        "Выбери свою группу:",
-        reply_markup=group_keyboard(),
-    )
+async def get_schedule_image():
 
+    timeout = aiohttp.ClientTimeout(total=60)
 
-# ---------------- ОБРАБОТКА КНОПОК ----------------
+    headers = {
+        "User-Agent": "Mozilla/5.0"
+    }
 
-@dp.callback_query(F.data.startswith("group:"))
-async def send_group_schedule(callback: CallbackQuery):
+    async with aiohttp.ClientSession(
+        timeout=timeout,
+        headers=headers,
+    ) as session:
 
-    group = callback.data.split(":", 1)[1]
+        async with session.get(SCHEDULE_PAGE) as response:
+            response.raise_for_status()
+            html = await response.text()
 
-    await callback.answer()
-
-    status = await callback.message.answer(
-        f"⏳ Ищу актуальное расписание группы {group}..."
-    )
-
-    try:
-
-        logging.info(
-            "Начинаю поиск группы: %s",
-            group,
-        )
-
-        image_data = await get_group_schedule(group)
-
-        photo = BufferedInputFile(
-            image_data,
-            filename=f"{group}.png",
-        )
-
-        await callback.message.answer_photo(
-            photo=photo,
-            caption=f"📚 Расписание группы {group}",
-        )
-
-        await status.delete()
-
-    except Exception as error:
-
-        logging.exception(
-            "Ошибка получения расписания группы %s",
-            group,
-        )
-
-        await status.edit_text(
-            "❌ Не удалось получить расписание.\n\n"
-            f"Причина: {str(error)[:700]}"
-        )
-
-
-# ---------------- СЕРВЕР RENDER ----------------
-
-async def health(request):
-
-    return web.Response(
-        text="Bot is running!"
-    )
-
-
-async def on_startup(bot: Bot):
-
-    webhook_url = (
-        f"https://{HOST}{WEBHOOK_PATH}"
-    )
-
-    await bot.set_webhook(webhook_url)
-
-    logging.info(
-        "Webhook установлен: %s",
-        webhook_url,
-    )
-
-
-async def on_shutdown(bot: Bot):
-
-    await bot.session.close()
-
-
-# ---------------- ЗАПУСК ----------------
-
-def main():
-
-    if not TOKEN:
-        raise RuntimeError(
-            "Не задан BOT_TOKEN"
-        )
-
-    if not HOST:
-        raise RuntimeError(
-            "Не найден RENDER_EXTERNAL_HOSTNAME"
-        )
-
-    bot = Bot(token=TOKEN)
+        soup = BeautifulSoup(html, "html.parser")
